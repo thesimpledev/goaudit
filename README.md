@@ -61,6 +61,9 @@ skipped:
 ```sh
 go install honnef.co/go/tools/cmd/staticcheck@latest
 go install github.com/kisielk/errcheck@latest
+go install go.uber.org/nilaway/cmd/nilaway@latest
+go install golang.org/x/tools/go/analysis/passes/shadow/cmd/shadow@latest
+go install golang.org/x/tools/cmd/deadcode@latest
 go install github.com/mgechev/revive@latest
 go install github.com/securego/gosec/v2/cmd/gosec@latest
 go install golang.org/x/vuln/cmd/govulncheck@latest
@@ -112,6 +115,7 @@ quality/security pipeline, with all tool noise stripped:
 | `go mod tidy -diff` | `WARNING` — go.mod/go.sum no longer match what the code imports (runs first, prints only, never applied; skipped with a note when the module graph cannot be loaded, e.g. offline) |
 | `gofmt -l` | `WARNING` — files needing formatting (list only) |
 | `go vet`, `errcheck` | `WARNING` — one line per diagnostic |
+| `nilaway -exclude-test-files`, `shadow`, `deadcode -test` | `WARNING` — one line per diagnostic (nilaway's trace of where the nil came from is folded onto its line; deadcode is skipped silently for modules with no `main` package). The only checks a [versioned `//nolint`](#suppressing-a-check-finding) can suppress |
 | `staticcheck` | `WARNING` for its `SA` bug checks; `ISSUE` for the simplification (`S1`), style (`ST1`), quickfix (`QF`) and unused (`U`) checks |
 | `go test -race -vet=all -shuffle=on -count=1 -timeout=30s` | `WARNING` — failing tests, build failures, data races |
 | `revive` | `ISSUE` — one line per diagnostic |
@@ -136,6 +140,57 @@ revive uses a
 `GOAUDIT_SKIP_CHECKS` skips checks by name (`tidy`, `capslock`, or
 `test,capslock`); any other non-empty value — like the traditional `1` —
 skips the whole suite.
+
+### Suppressing a check finding
+
+nilaway, shadow and deadcode have known false positives and no ignore
+comment of their own, so goaudit honors one for them, and only for
+them:
+
+```go
+x := f() //nolint:nilaway@v0.0.0-20261202182446-ebc0be1f5d12 // f never returns nil with a nil error
+```
+
+The comment goes on the finding's line, or on its own on the line
+directly above. Several checks can share one comment
+(`//nolint:nilaway@<v>,shadow@<v> // reason`). The version is the one
+built into the installed tool, read with:
+
+```sh
+go version -m $(command -v nilaway)   # the "mod" line
+```
+
+shadow and deadcode both report the `golang.org/x/tools` version.
+
+A finding is suppressed only when the comment names its check, gives
+the installed version, and gives a reason. Otherwise the finding stays a
+`WARNING` and says why the comment was not honored:
+
+- `nolint ignored: no reason given`
+- `nolint ignored: no tool version; use nilaway@<installed>`
+- `nolint written for nilaway@<old>, installed <new>: review and update the version`
+- `nolint ignored: cannot read the installed nilaway version` (a local
+  `(devel)` build)
+
+The version is what makes an upgrade safe: a newer analyzer may find
+something real on a line that was a false positive before, so every
+suppression for that tool comes back for review until its version is
+updated.
+
+A comment that no longer hides anything is itself a `WARNING`
+(`nolint:shadow hides nothing; remove it`), so ignores cannot pile up
+and later cover a new problem. nilaway skips test files, so a
+`//nolint:nilaway` in a `_test.go` file is always reported this way.
+
+Every other check is fixed rather than suppressed through goaudit. gosec
+has its own `// #nosec G<rule> -- <reason>`, staticcheck its
+`//lint:ignore`, and revive its `//revive:disable`; goaudit does not
+change how those work. govulncheck findings cannot be suppressed in
+code.
+
+A package holding only `_test.go` files (an acceptance suite, say) is
+checked like any other package, so deadcode sees the code its tests
+use.
 
 ## Severity and exit codes
 

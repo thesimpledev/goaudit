@@ -19,7 +19,7 @@ import (
 // the security scanners (gosec, govulncheck, and a dependency gaining a
 // high-risk capability). Warning is for the correctness tools, whose
 // findings are defects to fix: vet, staticcheck's bug checks, errcheck,
-// gofmt, go test, and the capability report. Issue is for the
+// nilaway, shadow, deadcode, gofmt, go test, and the capability report. Issue is for the
 // best-effort advice: revive, go fix's modernizations, and
 // staticcheck's style and simplification checks.
 type Level string
@@ -53,8 +53,9 @@ type Tool struct {
 
 // DefaultTools returns the standard check suite: gofmt (as -l, so the
 // audit never rewrites files), go vet, go fix (as -diff, reported as a
-// summary and likewise never applied), staticcheck, errcheck, revive,
-// gosec, govulncheck, and go test with the race detector. Coverage
+// summary and likewise never applied), staticcheck, errcheck, nilaway,
+// shadow, deadcode, revive, gosec, govulncheck, and go test with the race
+// detector. Coverage
 // artifacts are not collected.
 func DefaultTools() []Tool {
 	return []Tool{
@@ -63,6 +64,9 @@ func DefaultTools() []Tool {
 		{Name: "gofix", Level: LevelIssue, Resolve: gofixArgs, Parse: parseGofix},
 		{Name: "staticcheck", Level: LevelWarning, Args: []string{"staticcheck", "./..."}, Parse: parseStaticcheck},
 		{Name: "errcheck", Level: LevelWarning, Args: []string{"errcheck", "./..."}, Parse: lineParser("errcheck", false)},
+		{Name: "nilaway", Level: LevelWarning, Args: []string{"nilaway", "-exclude-test-files", "-pretty-print=false", "./..."}, Parse: parseNilaway},
+		{Name: "shadow", Level: LevelWarning, Args: []string{"shadow", "./..."}, Parse: lineParser("shadow", false)},
+		{Name: "deadcode", Level: LevelWarning, Args: []string{"deadcode", "-test", "./..."}, Parse: parseDeadcode},
 		// revive exits 0 even when it prints warnings, so its output is
 		// parsed regardless of exit code.
 		{Name: "revive", Level: LevelIssue, Resolve: reviveArgs, Parse: lineParser("revive", true)},
@@ -114,9 +118,10 @@ func fileExists(path string) bool {
 // notes about anything skipped. Packages that do not build on this
 // platform (e.g. Windows-only code audited on Linux) are left out of the
 // package-pattern tools and reported in a note, so the rest of the module
-// is still checked.
+// is still checked. Findings from nilaway, shadow and deadcode then pass
+// through applyNolint, which honors versioned //nolint comments.
 func Run(ctx context.Context, dir string, tools []Tool) ([]Issue, []string) {
-	pkgs, broken := listPackages(ctx, dir)
+	pkgs, pkgDirs, broken := listPackages(ctx, dir)
 	if len(pkgs) == 0 && len(broken) == 0 {
 		return nil, []string{"no Go packages; code checks skipped"}
 	}
@@ -129,6 +134,7 @@ func Run(ctx context.Context, dir string, tools []Tool) ([]Issue, []string) {
 		return nil, append(notes, "no packages build on this platform; code checks skipped")
 	}
 	var issues []Issue
+	versions := map[string]string{}
 	for _, tool := range tools {
 		args, note := resolveTool(dir, tool, pkgs, len(broken) > 0)
 		if len(args) == 0 {
@@ -138,9 +144,12 @@ func Run(ctx context.Context, dir string, tools []Tool) ([]Issue, []string) {
 			continue
 		}
 		tool.Args = args
+		if suppressible[tool.Name] {
+			versions[tool.Name] = toolVersion(args[0])
+		}
 		issues = append(issues, runTool(ctx, dir, tool)...)
 	}
-	return issues, notes
+	return applyNolint(dir, issues, pkgDirs, versions), notes
 }
 
 // resolveTool finalizes a tool's argv for dir. Empty args means the tool
@@ -227,27 +236,37 @@ func atLevel(issues []Issue, level Level) []Issue {
 // to the project), so this catches type errors like Windows-only syscall
 // fields, which a plain load would miss: Export stays empty for any
 // package that fails to build. -e keeps the exit code 0 so one broken
-// package cannot hide the rest.
-func listPackages(ctx context.Context, dir string) (pkgs, broken []string) {
-	cmd := exec.CommandContext(ctx, "go", "list", "-e", "-export", "-f", "{{.ImportPath}} {{if .Export}}ok{{else}}broken{{end}}", "./...")
+// package cannot hide the rest. A package with only _test.go files (an
+// acceptance suite, say) has no export data either, but it is not
+// broken: the tools load its tests, so it counts as buildable. dirs holds
+// the source directory of each buildable package, in the order of pkgs.
+func listPackages(ctx context.Context, dir string) (pkgs, dirs, broken []string) {
+	cmd := exec.CommandContext(ctx, "go", "list", "-e", "-export", "-f", listTemplate, "./...")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 {
+		fields := strings.SplitN(line, " ", 3)
+		if len(fields) != 3 {
 			continue
 		}
 		if fields[1] == "broken" {
 			broken = append(broken, fields[0])
 		} else {
 			pkgs = append(pkgs, fields[0])
+			dirs = append(dirs, fields[2])
 		}
 	}
-	return pkgs, broken
+	return pkgs, dirs, broken
 }
+
+// listTemplate prints "<import path> ok|broken <dir>"; the directory comes
+// last because it may contain spaces.
+const listTemplate = "{{.ImportPath}} " +
+	"{{if .Export}}ok{{else if and (not .GoFiles) (not .CgoFiles) (or .TestGoFiles .XTestGoFiles)}}ok{{else}}broken{{end}}" +
+	" {{.Dir}}"
 
 // outputLines merges and splits both output streams into trimmed lines.
 func outputLines(stdout, stderr []byte) []string {
@@ -295,6 +314,46 @@ func lineParser(tool string, evenOnSuccess bool) func(string, []byte, []byte, in
 		}
 		return issues
 	}
+}
+
+// parseNilaway folds each nilaway diagnostic into one issue. A diagnostic
+// is a file:line head followed by indented lines tracing where the nil
+// came from, and sometimes a "(Same nil source ...)" line listing other
+// places the same nil reaches; both are kept, joined onto the head,
+// because they are what makes the finding checkable.
+func parseNilaway(_ string, stdout, stderr []byte, exitCode int) []Issue {
+	if exitCode == 0 {
+		return nil
+	}
+	var issues []Issue
+	for _, line := range strings.Split(string(stdout)+"\n"+string(stderr), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		continuation := line[0] == ' ' || line[0] == '\t' || strings.HasPrefix(line, "(Same nil source")
+		if continuation && len(issues) > 0 {
+			issues[len(issues)-1].Detail += " " + trimmed
+			continue
+		}
+		if keepDiagnostic(trimmed) {
+			issues = append(issues, Issue{Tool: "nilaway", Detail: trimmed})
+		}
+	}
+	if len(issues) == 0 {
+		issues = append(issues, Issue{Tool: "nilaway", Detail: firstNonEmptyLine(stderr, stdout)})
+	}
+	return issues
+}
+
+// parseDeadcode reports each unreachable function. deadcode exits 0 even
+// when it finds some, and fails with "no main packages" on a library-only
+// module, which has nothing for it to check rather than a problem.
+func parseDeadcode(dir string, stdout, stderr []byte, exitCode int) []Issue {
+	if exitCode != 0 && strings.Contains(string(stderr), "no main packages") {
+		return nil
+	}
+	return lineParser("deadcode", true)(dir, stdout, stderr, exitCode)
 }
 
 // parseStaticcheck splits staticcheck's output by the check that

@@ -36,11 +36,20 @@ Report levels:
   SECURITY  gosec, govulncheck, or a dependency that gained a
             high-risk capability since its baseline
   WARNING   a typosquat suspect, or a defect with a definite fix:
-            vet, staticcheck's SA checks, errcheck, gofmt, a failing
-            test, an untidy go.mod (checked with "go mod tidy -diff",
+            vet, staticcheck's SA checks, errcheck, nilaway, shadow,
+            deadcode, gofmt, a failing test, an untidy go.mod (checked with "go mod tidy -diff",
             never applied)
   ISSUE     advice to weigh: revive, available modernizations, and
             staticcheck's style and simplification checks
+
+Suppressing a false positive (nilaway, shadow and deadcode only):
+
+  //nolint:<check>@<version> // <reason>
+
+  on the finding's line or the line above. <version> is the installed
+  tool's, from "go version -m $(command -v <check>)". A comment with no
+  reason or another version does not suppress, and one that hides
+  nothing is reported as a warning.
 
 Exit codes:
 

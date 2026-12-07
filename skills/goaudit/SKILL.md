@@ -72,6 +72,9 @@ install still audits dependencies and runs `gofmt`, `go vet`,
 ```sh
 go install honnef.co/go/tools/cmd/staticcheck@latest
 go install github.com/kisielk/errcheck@latest
+go install go.uber.org/nilaway/cmd/nilaway@latest
+go install golang.org/x/tools/go/analysis/passes/shadow/cmd/shadow@latest
+go install golang.org/x/tools/cmd/deadcode@latest
 go install github.com/mgechev/revive@latest
 go install github.com/securego/gosec/v2/cmd/gosec@latest
 go install golang.org/x/vuln/cmd/govulncheck@latest
@@ -86,7 +89,7 @@ Findings come at four levels:
 |---|---|---|
 | `FLAGGED` | known-malicious package (feed or local IOC match) | 1, always |
 | `SECURITY` | gosec, govulncheck, or a gained high-risk capability | 2, always |
-| `WARNING` | typosquat heuristic; vet, staticcheck's `SA` checks, errcheck, gofmt, failing tests, capability report, untidy go.mod | 2, always |
+| `WARNING` | typosquat heuristic; vet, staticcheck's `SA` checks, errcheck, nilaway, shadow, deadcode, gofmt, failing tests, capability report, untidy go.mod | 2, always |
 | `ISSUE` | revive, staticcheck's `S1`/`ST1`/`QF`/`U` checks, available modernizations from `go fix` | 2 only with `--fail-on-warn` |
 
 A `WARNING` is a defect with a definite fix, and fails the run on its
@@ -154,8 +157,42 @@ steady-state runs are cheap.
 
 ## False positives
 
+### In code: nilaway, shadow, deadcode
+
+These three checks are the only ones goaudit lets a comment suppress.
+Fix the code when the finding is real. When it is a false positive,
+suppress it at the site with the installed tool version and a reason:
+
+```go
+x := f() //nolint:nilaway@v0.0.0-20261202182446-ebc0be1f5d12 // f never returns nil with a nil error
+```
+
+The comment goes on the finding's line or on its own on the line above.
+Read the version from the `mod` line of
+`go version -m $(command -v nilaway)`; shadow and deadcode both report
+the `golang.org/x/tools` version.
+
+Messages a suppression can produce, all at `WARNING`:
+
+- `(nolint ignored: no reason given)`, `(nolint ignored: no tool version; use <check>@<installed>)`:
+  the comment is incomplete; complete it or fix the code.
+- `(nolint written for <check>@<old>, installed <new>: review and update the version)`:
+  the tool was upgraded. Re-check the finding against the new analyzer
+  before updating the version in the comment; it may now be real.
+- `(nolint ignored: cannot read the installed <check> version)`: the
+  tool is a local `(devel)` build; install a released version.
+- `nolint:<check> hides nothing; remove it`: the comment is stale.
+  Remove it.
+
+Every other check is fixed, or uses its own documented mechanism (gosec
+`// #nosec G<rule> -- <reason>`, staticcheck `//lint:ignore`, revive
+`//revive:disable`). Never use `//nolint` for gosec, govulncheck, vet,
+errcheck or staticcheck findings: goaudit does not honor it.
+
+### Dependencies
+
 A typosquat `WARNING` on a module that is genuinely fine, or any other
-false positive, is suppressed with an `allow` entry in a
+dependency false positive, is suppressed with an `allow` entry in a
 `.goaudit-ioc.json` next to the project's `go.mod`:
 
 ```json
