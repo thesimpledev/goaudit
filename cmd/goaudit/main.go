@@ -78,6 +78,7 @@ type options struct {
 	verbose         bool
 	cli             bool
 	updateBaselines bool
+	vendor          bool
 }
 
 func main() {
@@ -124,6 +125,7 @@ func newFlagSet(opts *options, w io.Writer) *flag.FlagSet {
 	fs.BoolVar(&opts.verbose, "verbose", false, "include clean modules in the report")
 	fs.BoolVar(&opts.cli, "cli", false, "show every check finding in the text report instead of 10 lines per tool")
 	fs.BoolVar(&opts.updateBaselines, "update-baselines", false, "re-record each project's capslock capability baseline, accepting its current capabilities")
+	fs.BoolVar(&opts.vendor, "vendor", false, "report code check findings located in vendor folders, which are left out by default")
 	fs.Usage = func() { printUsage(w, fs) }
 	return fs
 }
@@ -314,7 +316,7 @@ func (a *app) runChecks(ctx context.Context, dir string) ([]checks.Issue, []stri
 			tools = append(tools, t)
 		}
 	}
-	issues, notes := checks.Run(ctx, dir, tools)
+	issues, notes := checks.Run(ctx, dir, tools, checks.Options{IncludeVendor: a.opts.vendor})
 	if !skip["capslock"] {
 		capsIssues, capsNotes := checks.Capslock(ctx, dir, a.opts.updateBaselines)
 		issues = append(issues, capsIssues...)
@@ -476,7 +478,7 @@ func (a *app) loadFeedSet(ctx context.Context, spec feedSpec, now time.Time) (*i
 
 // staleFeedFallback serves the stale cached feed after a download failure,
 // or no feed data at all, always with a warning note.
-func (a *app) staleFeedFallback(spec feedSpec, data []byte, meta *feed.Meta, cause error, now time.Time) (*ioc.Set, []string) {
+func (a *app) staleFeedFallback(spec feedSpec, data []byte, meta feed.Meta, cause error, now time.Time) (*ioc.Set, []string) {
 	if data != nil && meta.URL == spec.url {
 		if set, err := spec.parse(data, spec.url); err == nil {
 			return set, []string{fmt.Sprintf("WARNING: %s download failed (%v); using cached feed from %s ago", spec.name, cause, meta.Age(now))}
@@ -490,7 +492,7 @@ func (a *app) staleFeedFallback(spec feedSpec, data []byte, meta *feed.Meta, cau
 func (a *app) notModifiedFeedSet(spec feedSpec, cache *feed.Cache, data []byte, etag string, now time.Time) (*ioc.Set, []string) {
 	set, err := spec.parse(data, spec.url)
 	if err != nil {
-		return a.staleFeedFallback(spec, nil, nil, fmt.Errorf("cached feed is unreadable: %w", err), now)
+		return a.staleFeedFallback(spec, nil, feed.Meta{}, fmt.Errorf("cached feed is unreadable: %w", err), now)
 	}
 	note := spec.name + " unchanged (304); using cache"
 	if werr := cache.WriteMeta(feed.Meta{URL: spec.url, ETag: etag, FetchedAt: now}); werr != nil {

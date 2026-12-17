@@ -129,6 +129,15 @@ checks, and the modernizations `go fix` offers. A staticcheck line whose
 check code cannot be read stays a `WARNING`, so nothing is quietly
 demoted.
 
+The code checks never report a finding located in a `vendor`,
+`testdata`, or hidden folder: goaudit drops those itself, whatever the
+tool behind the check does. `--vendor` reports the findings in `vendor`
+folders. It only lifts the filter, so it shows what a tool already
+reports there (`gofmt`, and any other tool that walks into `vendor` on
+its own) and does not make a tool load vendored packages. The
+dependency audit, `govulncheck`, and `capslock` cover vendored modules
+either way.
+
 The text report shows at most 10 lines per tool per project, summing
 the rest into one `+N more` line — but the counts in the result line
 always cover every finding. `--cli` prints every line, and the JSON
@@ -232,6 +241,7 @@ goaudit --path . --fail-on-warn   # anything at all fails the gate
 | `--verbose` | false | Include clean modules in the report |
 | `--cli` | false | Show every check finding in the text report instead of 10 lines per tool (the JSON report always has everything) |
 | `--update-baselines` | false | Re-record each project's capslock capability baseline, accepting its current capabilities |
+| `--vendor` | false | Report code check findings located in `vendor` folders, which are left out by default |
 
 `goaudit help` (or `--help`) prints the full built-in reference: flags,
 exit codes, environment variables, and examples.

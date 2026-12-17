@@ -591,7 +591,7 @@ func TestHelp(t *testing.T) {
 			t.Errorf("run(%v) = %d, want %d", argv, code, exitClean)
 		}
 		out := stdout.String() + stderr.String()
-		for _, want := range []string{"Usage:", "-cli", "Exit codes:", "GOAUDIT_SKIP_CHECKS"} {
+		for _, want := range []string{"Usage:", "-cli", "-vendor", "Exit codes:", "GOAUDIT_SKIP_CHECKS"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("run(%v) help output missing %q:\n%s", argv, want, out)
 			}
@@ -608,5 +608,54 @@ func TestUpdateBaselinesFlag(t *testing.T) {
 	opts, _, ok = parseFlags([]string{"--path", "x"}, &errOut)
 	if !ok || opts.updateBaselines {
 		t.Errorf("flag should default to false: %+v", opts)
+	}
+}
+
+func TestVendorFlag(t *testing.T) {
+	var errOut bytes.Buffer
+	opts, _, ok := parseFlags([]string{"--vendor"}, &errOut)
+	if !ok || !opts.vendor {
+		t.Errorf("flag not parsed: %+v (%s)", opts, errOut.String())
+	}
+	opts, _, ok = parseFlags(nil, &errOut)
+	if !ok || opts.vendor {
+		t.Errorf("flag should default to false: %+v", opts)
+	}
+}
+
+// TestRunLeavesVendorOutUnlessAsked audits a vendored project whose only
+// problem is an unformatted file inside its vendor folder: the code checks
+// leave it out by default and report it with --vendor.
+func TestRunLeavesVendorOutUnlessAsked(t *testing.T) {
+	fakeFeed(t, emptyFeed)
+	// Only gofmt runs: it ships with Go, and it walks into vendor on its own.
+	t.Setenv("GOAUDIT_SKIP_CHECKS", "tidy,vet,gofix,staticcheck,errcheck,nilaway,shadow,deadcode,revive,gosec,govulncheck,test,capslock")
+	proj := t.TempDir()
+	writeFile(t, filepath.Join(proj, "go.mod"),
+		"module example.test/fixture\n\ngo 1.23\n\nrequire example.org/harmless/dep v1.0.0\n")
+	writeFile(t, filepath.Join(proj, "lib.go"),
+		"// Package fixture is a test fixture.\npackage fixture\n\nimport \"example.org/harmless/dep\"\n\n"+
+			"// Name returns the dependency's name.\nfunc Name() string { return dep.Name() }\n")
+	writeFile(t, filepath.Join(proj, "vendor", "modules.txt"),
+		"# example.org/harmless/dep v1.0.0\n## explicit; go 1.23\nexample.org/harmless/dep\n")
+	vendored := filepath.Join("vendor", "example.org", "harmless", "dep", "dep.go")
+	writeFile(t, filepath.Join(proj, vendored),
+		"// Package dep is a test fixture.\npackage dep\n\n// Name names the fixture.\nfunc Name() string    { return \"dep\" }\n")
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--path", proj}, &out, &errOut); code != exitClean {
+		t.Errorf("default run exit = %d, want %d\nstdout: %s\nstderr: %s", code, exitClean, out.String(), errOut.String())
+	}
+	if strings.Contains(out.String(), vendored) {
+		t.Errorf("default run reported the vendored file:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"--path", proj, "--vendor"}, &out, &errOut); code != exitWarnings {
+		t.Errorf("--vendor run exit = %d, want %d\nstdout: %s\nstderr: %s", code, exitWarnings, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "file needs gofmt: "+vendored) {
+		t.Errorf("--vendor run did not report the vendored file:\n%s", out.String())
 	}
 }

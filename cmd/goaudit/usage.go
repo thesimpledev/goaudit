@@ -25,6 +25,10 @@ most 10 lines per tool and sums the rest into one "+N more" line; the
 counts in the result line always cover every finding. Use --cli to
 print every line, or read the JSON report — it is never capped.
 
+The code checks never report a finding located in a vendor, testdata,
+or hidden folder. --vendor reports the ones in vendor folders. The
+dependency checks cover vendored modules either way.
+
 Flags:
 
 `
@@ -77,6 +81,7 @@ Examples:
   goaudit --path . --fail-on-warn    CI gate: any finding at all fails
   goaudit --cli                      show every finding, no per-tool cap
   goaudit --update-baselines         accept current capslock capabilities
+  goaudit --vendor                   report findings in vendor folders too
 
 Full documentation: https://github.com/thesimpledev/goaudit
 `

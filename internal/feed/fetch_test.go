@@ -116,3 +116,15 @@ func TestFetchDoesNotRetryClientError(t *testing.T) {
 		t.Errorf("requests = %d, want 1 (4xx must not be retried)", requests)
 	}
 }
+
+// TestReadResponseRejectsMissingResponse covers a transport that hands
+// back no response and no error: a retryable failure, never a panic.
+func TestReadResponseRejectsMissingResponse(t *testing.T) {
+	res, retryable, err := readResponse(nil, "https://example.com/feed", "")
+	if err == nil || res != nil {
+		t.Fatalf("res = %+v, err = %v; want an error and no result", res, err)
+	}
+	if !retryable {
+		t.Error("a missing response should be retried like any transport failure")
+	}
+}

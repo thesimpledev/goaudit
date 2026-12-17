@@ -31,24 +31,36 @@ const (
 )
 
 // Issue is one problem reported by one tool, at the level its tool
-// reports at.
+// reports at. A parser sets file when Detail does not begin with the
+// position of the finding, so the finding can still be placed.
 type Issue struct {
 	Tool   string `json:"tool"`
 	Detail string `json:"detail"`
 	Level  Level  `json:"level"`
+	file   string
 }
 
 // Tool describes one external check: the command to run, the level its
 // findings are reported at, and how to turn its output into issues. When
 // Resolve is set it computes the argv for a specific project directory;
 // returning no argv skips the tool for that project with the returned
-// note.
+// note. ParseFiles takes the place of Parse for a tool that reports whole
+// files (gofmt, go fix): it leaves out the files in skipped folders
+// itself, keeping vendored ones when includeVendor is set.
 type Tool struct {
-	Name    string
-	Level   Level
-	Args    []string
-	Resolve func(dir string) (args []string, note string)
-	Parse   func(dir string, stdout, stderr []byte, exitCode int) []Issue
+	Name       string
+	Level      Level
+	Args       []string
+	Resolve    func(dir string) (args []string, note string)
+	Parse      func(dir string, stdout, stderr []byte, exitCode int) []Issue
+	ParseFiles func(dir string, stdout, stderr []byte, exitCode int, includeVendor bool) []Issue
+}
+
+// Options adjusts one run of the check suite.
+type Options struct {
+	// IncludeVendor keeps the findings located in vendor folders, which
+	// are left out by default.
+	IncludeVendor bool
 }
 
 // DefaultTools returns the standard check suite: gofmt (as -l, so the
@@ -59,9 +71,9 @@ type Tool struct {
 // artifacts are not collected.
 func DefaultTools() []Tool {
 	return []Tool{
-		{Name: "gofmt", Level: LevelWarning, Args: []string{"gofmt", "-l", "."}, Parse: parseGofmt},
+		{Name: "gofmt", Level: LevelWarning, Args: []string{"gofmt", "-l", "."}, ParseFiles: parseGofmt},
 		{Name: "vet", Level: LevelWarning, Args: []string{"go", "vet", "./..."}, Parse: lineParser("vet", false)},
-		{Name: "gofix", Level: LevelIssue, Resolve: gofixArgs, Parse: parseGofix},
+		{Name: "gofix", Level: LevelIssue, Resolve: gofixArgs, ParseFiles: parseGofix},
 		{Name: "staticcheck", Level: LevelWarning, Args: []string{"staticcheck", "./..."}, Parse: parseStaticcheck},
 		{Name: "errcheck", Level: LevelWarning, Args: []string{"errcheck", "./..."}, Parse: lineParser("errcheck", false)},
 		{Name: "nilaway", Level: LevelWarning, Args: []string{"nilaway", "-exclude-test-files", "-pretty-print=false", "./..."}, Parse: parseNilaway},
@@ -118,9 +130,12 @@ func fileExists(path string) bool {
 // notes about anything skipped. Packages that do not build on this
 // platform (e.g. Windows-only code audited on Linux) are left out of the
 // package-pattern tools and reported in a note, so the rest of the module
-// is still checked. Findings from nilaway, shadow and deadcode then pass
-// through applyNolint, which honors versioned //nolint comments.
-func Run(ctx context.Context, dir string, tools []Tool) ([]Issue, []string) {
+// is still checked. Findings located in vendor, testdata, or hidden
+// folders are dropped whatever the tool that reported them, vendor ones
+// only unless opts.IncludeVendor is set. Findings from nilaway, shadow and
+// deadcode then pass through applyNolint, which honors versioned //nolint
+// comments.
+func Run(ctx context.Context, dir string, tools []Tool, opts Options) ([]Issue, []string) {
 	pkgs, pkgDirs, broken := listPackages(ctx, dir)
 	if len(pkgs) == 0 && len(broken) == 0 {
 		return nil, []string{"no Go packages; code checks skipped"}
@@ -147,9 +162,9 @@ func Run(ctx context.Context, dir string, tools []Tool) ([]Issue, []string) {
 		if suppressible[tool.Name] {
 			versions[tool.Name] = toolVersion(args[0])
 		}
-		issues = append(issues, runTool(ctx, dir, tool)...)
+		issues = append(issues, runTool(ctx, dir, tool, opts.IncludeVendor)...)
 	}
-	return applyNolint(dir, issues, pkgDirs, versions), notes
+	return applyNolint(dir, dropSkipped(dir, issues, opts.IncludeVendor), pkgDirs, versions), notes
 }
 
 // resolveTool finalizes a tool's argv for dir. Empty args means the tool
@@ -188,7 +203,7 @@ func expandPattern(args, pkgs []string) []string {
 	return out
 }
 
-func runTool(ctx context.Context, dir string, tool Tool) []Issue {
+func runTool(ctx context.Context, dir string, tool Tool, includeVendor bool) []Issue {
 	cmd := exec.CommandContext(ctx, tool.Args[0], tool.Args[1:]...) // #nosec G204 -- argv comes from the fixed tool table above
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
@@ -202,7 +217,16 @@ func runTool(ctx context.Context, dir string, tool Tool) []Issue {
 		}
 		exitCode = exitErr.ExitCode()
 	}
-	return atLevel(tool.Parse(dir, stdout.Bytes(), stderr.Bytes(), exitCode), tool.level())
+	return atLevel(tool.parse(dir, stdout.Bytes(), stderr.Bytes(), exitCode, includeVendor), tool.level())
+}
+
+// parse reduces one run's output to issues with whichever parser the tool
+// declares.
+func (t Tool) parse(dir string, stdout, stderr []byte, exitCode int, includeVendor bool) []Issue {
+	if t.ParseFiles != nil {
+		return t.ParseFiles(dir, stdout, stderr, exitCode, includeVendor)
+	}
+	return t.Parse(dir, stdout, stderr, exitCode)
 }
 
 // level is the tool's reporting level, defaulting to Warning so a tool
@@ -406,11 +430,12 @@ func trailingCheckCode(detail string) string {
 }
 
 // parseGofmt turns `gofmt -l .` output (one unformatted file per line)
-// into issues, skipping vendored, testdata, and hidden paths.
-func parseGofmt(_ string, stdout, _ []byte, _ int) []Issue {
+// into issues, skipping vendored, testdata, and hidden paths. Vendored
+// files are kept when includeVendor is set.
+func parseGofmt(_ string, stdout, _ []byte, _ int, includeVendor bool) []Issue {
 	var issues []Issue
 	for _, line := range outputLines(stdout, nil) {
-		if skipPath(line) {
+		if skipPath(line, includeVendor) {
 			continue
 		}
 		issues = append(issues, Issue{Tool: "gofmt", Detail: "file needs gofmt: " + line})
@@ -423,8 +448,9 @@ func parseGofmt(_ string, stdout, _ []byte, _ int) []Issue {
 // summary line, so available fixes are visible without a wall of diff
 // hunks drowning the real findings. Exit 0 means nothing to fix; a
 // non-zero exit with no diff headers is a real failure (e.g. the module
-// does not build), reported as-is.
-func parseGofix(dir string, stdout, stderr []byte, exitCode int) []Issue {
+// does not build), reported as-is. Vendored files count toward the summary
+// only when includeVendor is set.
+func parseGofix(dir string, stdout, stderr []byte, exitCode int, includeVendor bool) []Issue {
 	if exitCode == 0 {
 		return nil
 	}
@@ -442,7 +468,7 @@ func parseGofix(dir string, stdout, stderr []byte, exitCode int) []Issue {
 				name = rel
 			}
 		}
-		if !skipPath(name) {
+		if !skipPath(name, includeVendor) {
 			seen[name] = true
 		}
 	}
@@ -455,16 +481,81 @@ func parseGofix(dir string, stdout, stderr []byte, exitCode int) []Issue {
 	return []Issue{{Tool: "gofix", Detail: fmt.Sprintf("modernizations available in %d file(s) — preview with 'go fix -diff ./...' (never auto-applied)", len(seen))}}
 }
 
-func skipPath(p string) bool {
+// skipPath reports whether p lies in a folder the code checks leave out:
+// testdata, a hidden folder, or vendor unless includeVendor is set. p is
+// relative to the project, so a leading ".." (the vendor folder a
+// workspace shares sits above its members) is not a hidden folder.
+func skipPath(p string, includeVendor bool) bool {
 	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
-		if seg == "vendor" || seg == "testdata" {
+		if seg == "testdata" || (seg == "vendor" && !includeVendor) {
 			return true
 		}
-		if seg != "." && strings.HasPrefix(seg, ".") {
+		if seg != "." && seg != ".." && strings.HasPrefix(seg, ".") {
 			return true
 		}
 	}
 	return false
+}
+
+// dropSkipped removes the findings located in a folder skipPath leaves
+// out. A finding with no file position (a failing test, a vulnerability, a
+// tool that could not run) is always kept.
+func dropSkipped(dir string, issues []Issue, includeVendor bool) []Issue {
+	roots := projectRoots(dir)
+	kept := make([]Issue, 0, len(issues))
+	for _, is := range issues {
+		if file, ok := issueFile(roots[0], is); ok && skipPath(pathInProject(roots, file), includeVendor) {
+			continue
+		}
+		kept = append(kept, is)
+	}
+	return kept
+}
+
+// projectRoots returns the absolute project directory and, when it is
+// reached through a symlink, its resolved form as well: tools print
+// either one.
+func projectRoots(dir string) []string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	roots := []string{dir}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved != dir {
+		roots = append(roots, resolved)
+	}
+	return roots
+}
+
+// issueFile returns the absolute path of the file a finding is in.
+func issueFile(dir string, is Issue) (file string, ok bool) {
+	if is.file == "" {
+		file, _, ok = findingPos(dir, is.Detail)
+		return file, ok
+	}
+	if filepath.IsAbs(is.file) {
+		return filepath.Clean(is.file), true
+	}
+	return filepath.Join(dir, is.file), true
+}
+
+// pathInProject returns file relative to the project root that contains
+// it. A file outside every root (a vendor folder shared by a workspace)
+// comes back relative to the first, starting with "..".
+func pathInProject(roots []string, file string) string {
+	outside := file
+	for i, root := range roots {
+		rel, err := filepath.Rel(root, file)
+		if err != nil {
+			continue
+		}
+		if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return rel
+		}
+		if i == 0 {
+			outside = rel
+		}
+	}
+	return outside
 }
 
 // parseGoTest keeps only failure lines from `go test` output.

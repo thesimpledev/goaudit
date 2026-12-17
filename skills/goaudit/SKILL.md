@@ -57,6 +57,11 @@ no network needed for the module list. In such a monorepo, a dependency
 finding repeats under every member project, because the vendor directory
 is shared: fixing it once fixes them all.
 
+The code checks never report a finding located in a `vendor`,
+`testdata`, or hidden folder; goaudit drops those itself. `--vendor`
+reports the ones in `vendor` folders. Do not add it unless asked: the
+dependency checks cover vendored modules either way.
+
 Check that `goaudit` is on `PATH` before relying on it. If it is
 missing:
 
@@ -124,6 +129,7 @@ terminal.
 | `--verbose` | false | Include clean modules in the report |
 | `--cli` | false | Show every finding in the text report |
 | `--update-baselines` | false | Re-record capslock baselines, accepting current capabilities |
+| `--vendor` | false | Report code check findings located in `vendor` folders |
 
 ## Environment variables
 

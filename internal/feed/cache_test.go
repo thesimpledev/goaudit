@@ -9,7 +9,7 @@ import (
 
 func TestCacheRoundTrip(t *testing.T) {
 	c := &Cache{Dir: filepath.Join(t.TempDir(), "cache")}
-	if data, meta := c.Load(); data != nil || meta != nil {
+	if data, meta := c.Load(); data != nil || meta != (Meta{}) {
 		t.Fatal("expected an empty cache before Store")
 	}
 	want := Meta{URL: "https://example.com/feed", ETag: `"abc"`, FetchedAt: time.Now().UTC()}
@@ -20,7 +20,7 @@ func TestCacheRoundTrip(t *testing.T) {
 	if string(data) != "hello" {
 		t.Errorf("data = %q, want hello", data)
 	}
-	if got == nil || got.URL != want.URL || got.ETag != want.ETag {
+	if got.URL != want.URL || got.ETag != want.ETag {
 		t.Errorf("meta = %+v, want %+v", got, want)
 	}
 }
@@ -35,7 +35,7 @@ func TestCacheWriteMeta(t *testing.T) {
 		t.Fatalf("WriteMeta: %v", err)
 	}
 	_, meta := c.Load()
-	if meta == nil || !meta.FetchedAt.Equal(later) {
+	if !meta.FetchedAt.Equal(later) {
 		t.Errorf("meta not updated: %+v", meta)
 	}
 }

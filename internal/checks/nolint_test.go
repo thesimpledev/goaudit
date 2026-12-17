@@ -200,7 +200,7 @@ func TestRunHonorsVersionedNolintWithShadow(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			issues, _ := Run(context.Background(), nolintFixture(t, src(tc.comment)), []Tool{tool})
+			issues, _ := Run(context.Background(), nolintFixture(t, src(tc.comment)), []Tool{tool}, Options{})
 			if len(issues) != tc.want {
 				t.Fatalf("issues = %+v, want %d", issues, tc.want)
 			}

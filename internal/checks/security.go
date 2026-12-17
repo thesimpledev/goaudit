@@ -32,6 +32,7 @@ func parseGosec(dir string, stdout, stderr []byte, exitCode int) []Issue {
 		issues = append(issues, Issue{
 			Tool:   "gosec",
 			Detail: fmt.Sprintf("%s (%s): %s [%s:%s]", gi.RuleID, gi.Severity, gi.Details, file, gi.Line),
+			file:   gi.File,
 		})
 	}
 	return issues

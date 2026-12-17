@@ -75,23 +75,23 @@ func (c *Cache) fileName(ext string) string {
 	return "feed-" + c.Key + "." + ext
 }
 
-// Load returns the cached feed bytes and metadata, or (nil, nil) when no
-// usable cache exists. A corrupt or partial cache is treated as missing so
-// the caller simply refetches.
-func (c *Cache) Load() ([]byte, *Meta) {
+// Load returns the cached feed bytes and metadata, or nil bytes and a zero
+// Meta when no usable cache exists. A corrupt or partial cache is treated
+// as missing so the caller simply refetches.
+func (c *Cache) Load() ([]byte, Meta) {
 	metaRaw, err := os.ReadFile(c.metaPath()) // #nosec G304 -- path is built from the user's own --cache-dir flag
 	if err != nil {
-		return nil, nil
+		return nil, Meta{}
 	}
 	var meta Meta
-	if err := json.Unmarshal(metaRaw, &meta); err != nil {
-		return nil, nil
+	if err = json.Unmarshal(metaRaw, &meta); err != nil {
+		return nil, Meta{}
 	}
 	data, err := os.ReadFile(c.dataPath()) // #nosec G304 -- path is built from the user's own --cache-dir flag
 	if err != nil {
-		return nil, nil
+		return nil, Meta{}
 	}
-	return data, &meta
+	return data, meta
 }
 
 // Store writes the feed bytes and metadata to disk.

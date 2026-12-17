@@ -11,12 +11,17 @@ import (
 
 func TestParseGofmt(t *testing.T) {
 	out := []byte("main.go\ncmd/tool/util.go\nvendor/dep/x.go\n.hidden/y.go\ntestdata/z.go\n")
-	issues := parseGofmt("/proj", out, nil, 0)
+	issues := parseGofmt("/proj", out, nil, 0, false)
 	if len(issues) != 2 {
 		t.Fatalf("issues = %+v, want 2 (vendor/hidden/testdata skipped)", issues)
 	}
 	if !strings.Contains(issues[0].Detail, "main.go") {
 		t.Errorf("first issue = %+v", issues[0])
+	}
+
+	withVendor := parseGofmt("/proj", out, nil, 0, true)
+	if len(withVendor) != 3 || !strings.Contains(withVendor[2].Detail, "vendor/dep/x.go") {
+		t.Errorf("issues = %+v, want 3 with the vendored file last (hidden/testdata still skipped)", withVendor)
 	}
 }
 
@@ -42,7 +47,7 @@ func TestParseGofix(t *testing.T) {
 -old
 +new
 `)
-	issues := parseGofix("/proj", diff, nil, 1)
+	issues := parseGofix("/proj", diff, nil, 1, false)
 	if len(issues) != 1 {
 		t.Fatalf("issues = %+v, want one summary line", issues)
 	}
@@ -53,16 +58,205 @@ func TestParseGofix(t *testing.T) {
 		t.Errorf("detail = %q, diff hunks must not leak into the report", issues[0].Detail)
 	}
 
-	if issues := parseGofix("/proj", nil, nil, 0); issues != nil {
+	if issues := parseGofix("/proj", nil, nil, 0, false); issues != nil {
 		t.Errorf("exit 0 should mean no issues, got %+v", issues)
 	}
 	vendorOnly := []byte("--- /proj/vendor/dep/x.go (old)\n+++ /proj/vendor/dep/x.go (new)\n@@ -1,1 +1,1 @@\n-old\n+new\n")
-	if issues := parseGofix("/proj", vendorOnly, nil, 1); issues != nil {
+	if issues := parseGofix("/proj", vendorOnly, nil, 1, false); issues != nil {
 		t.Errorf("vendor-only diff should be silent, got %+v", issues)
 	}
-	broken := parseGofix("/proj", nil, []byte("go: cannot find module\n"), 1)
+	broken := parseGofix("/proj", nil, []byte("go: cannot find module\n"), 1, false)
 	if len(broken) != 1 || broken[0].Detail != "go: cannot find module" {
 		t.Errorf("failure without a diff should surface the error, got %+v", broken)
+	}
+}
+
+// TestParseGofixIncludingVendor covers the --vendor run: vendored files
+// count toward the summary, while testdata and hidden folders stay out.
+func TestParseGofixIncludingVendor(t *testing.T) {
+	hunk := func(name string) string {
+		return "--- /proj/" + name + " (old)\n+++ /proj/" + name + " (new)\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+	}
+	diff := []byte(hunk("main.go") + hunk("vendor/dep/x.go") + hunk("testdata/y.go") + hunk(".hidden/z.go"))
+	issues := parseGofix("/proj", diff, nil, 1, true)
+	if len(issues) != 1 || !strings.Contains(issues[0].Detail, "2 file(s)") {
+		t.Errorf("issues = %+v, want one summary naming 2 files (main.go and the vendored file)", issues)
+	}
+	vendorOnly := parseGofix("/proj", []byte(hunk("vendor/dep/x.go")), nil, 1, true)
+	if len(vendorOnly) != 1 || !strings.Contains(vendorOnly[0].Detail, "1 file(s)") {
+		t.Errorf("issues = %+v, want one summary naming the vendored file", vendorOnly)
+	}
+}
+
+// details lists the Detail of each issue, for comparing what a filter kept.
+func details(issues []Issue) []string {
+	out := make([]string, 0, len(issues))
+	for _, is := range issues {
+		out = append(out, is.Detail)
+	}
+	return out
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestDropSkippedByFolder pins the guarantee that no code check reports a
+// finding located in a vendor, testdata, or hidden folder, in every shape
+// a tool prints a position in, and that --vendor lifts only the vendor
+// part.
+func TestDropSkippedByFolder(t *testing.T) {
+	nilaway := defaultTool(t, "nilaway").Parse("/proj", nil, []byte(
+		"/proj/vendor/dep/n.go:26:14: Potential nil panic detected. Observed nil flow from source to dereference point: \n"+
+			"\t- proj/main.go:14:9: literal `nil` returned from `find()` in position 0\n"), 3)
+	gosec := parseGosec("/proj", []byte(`{"Issues":[`+
+		`{"severity":"HIGH","rule_id":"G204","details":"Subprocess launched","file":"/proj/vendor/dep/g.go","line":"7"},`+
+		`{"severity":"HIGH","rule_id":"G204","details":"Subprocess launched","file":"/proj/cmd/main.go","line":"9"}]}`), nil, 1)
+	kept := []Issue{
+		{Tool: "vet", Detail: "main.go:3:1: first-party finding"},
+		{Tool: "vet", Detail: "./lib/lib.go:4:2: first-party finding"},
+		{Tool: "shadow", Detail: "/proj/cmd/main.go:5:3: first-party finding"},
+		{Tool: "vet", Detail: "main.go:6:2: could not import vendor/dep/x.go:1:1: the message names vendor"},
+		{Tool: "revive", Detail: "cmd/vendor.go:7:1: a file named vendor.go is not a vendor folder"},
+		{Tool: "revive", Detail: "vendored/x.go:8:1: a folder named vendored is not a vendor folder"},
+		{Tool: "test", Detail: "--- FAIL: TestFoo (0.01s)"},
+		{Tool: "test", Detail: "FAIL\tgithub.com/x/y/pkg\t0.123s"},
+		{Tool: "govulncheck", Detail: "GO-2026-5856: leak in crypto/tls (stdlib@go1.26.4, fixed in go1.26.5)"},
+		{Tool: "staticcheck", Detail: "could not run: exec: \"staticcheck\": executable file not found"},
+	}
+	vendored := []Issue{
+		{Tool: "revive", Detail: "vendor/dep/x.go:3:1: relative path"},
+		{Tool: "revive", Detail: "./vendor/dep/x.go:3:1: relative path with a leading dot"},
+		{Tool: "shadow", Detail: "/proj/vendor/dep/x.go:3:1: absolute path"},
+		{Tool: "revive", Detail: "internal/vendor/dep/x.go:3:1: nested vendor folder"},
+		nilaway[0],
+		gosec[0],
+	}
+	alwaysDropped := []Issue{
+		{Tool: "revive", Detail: "testdata/fixture.go:3:1: testdata"},
+		{Tool: "shadow", Detail: "/proj/pkg/testdata/fixture.go:3:1: nested testdata"},
+		{Tool: "revive", Detail: ".cache/gen.go:3:1: hidden folder"},
+		{Tool: "shadow", Detail: "/proj/pkg/.gen/gen.go:3:1: nested hidden folder"},
+	}
+	kept = append(kept, gosec[1])
+	all := append(append(append([]Issue{}, kept...), vendored...), alwaysDropped...)
+
+	if got := details(dropSkipped("/proj", all, false)); !sameStrings(got, details(kept)) {
+		t.Errorf("default run kept\n%q\nwant only the first-party findings\n%q", got, details(kept))
+	}
+	wantWithVendor := details(append(append([]Issue{}, kept...), vendored...))
+	if got := details(dropSkipped("/proj", all, true)); !sameStrings(got, wantWithVendor) {
+		t.Errorf("--vendor run kept\n%q\nwant first-party and vendored findings\n%q", got, wantWithVendor)
+	}
+}
+
+// TestDropSkippedJudgesPathsInsideTheProject covers a project that itself
+// sits under a hidden or vendor folder: only the part of a path inside the
+// project decides, so its own findings are never hidden.
+func TestDropSkippedJudgesPathsInsideTheProject(t *testing.T) {
+	const dir = "/home/user/.cache/vendor/testdata/proj"
+	issues := []Issue{
+		{Tool: "shadow", Detail: dir + "/main.go:3:1: absolute first-party"},
+		{Tool: "vet", Detail: "main.go:4:1: relative first-party"},
+		{Tool: "shadow", Detail: dir + "/vendor/dep/x.go:5:1: vendored"},
+	}
+	want := []string{issues[0].Detail, issues[1].Detail}
+	if got := details(dropSkipped(dir, issues, false)); !sameStrings(got, want) {
+		t.Errorf("kept %q, want %q", got, want)
+	}
+}
+
+// TestDropSkippedWorkspaceVendor covers a workspace-vendored monorepo,
+// where the shared vendor folder sits above the member project.
+func TestDropSkippedWorkspaceVendor(t *testing.T) {
+	issues := []Issue{
+		{Tool: "shadow", Detail: "/ws/vendor/dep/x.go:3:1: workspace vendor"},
+		{Tool: "shadow", Detail: "/ws/other/lib.go:4:1: another member's code"},
+	}
+	if got := details(dropSkipped("/ws/member", issues, false)); !sameStrings(got, []string{issues[1].Detail}) {
+		t.Errorf("default run kept %q, want only the other member's finding", got)
+	}
+	if got := dropSkipped("/ws/member", issues, true); len(got) != 2 {
+		t.Errorf("--vendor run kept %+v, want both", got)
+	}
+}
+
+// TestDropSkippedSymlinkedProject covers a project reached through a
+// symlink while a tool prints the resolved path: the finding is still
+// judged by its place inside the project, not by the real path's hidden
+// parent.
+func TestDropSkippedSymlinkedProject(t *testing.T) {
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	realDir := filepath.Join(root, ".store", "proj")
+	if err := os.MkdirAll(realDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Skipf("cannot create a symlink here: %v", err)
+	}
+	issues := []Issue{
+		{Tool: "shadow", Detail: filepath.Join(realDir, "main.go") + ":3:1: first-party"},
+		{Tool: "shadow", Detail: filepath.Join(realDir, "vendor", "dep", "x.go") + ":4:1: vendored"},
+	}
+	if got := details(dropSkipped(link, issues, false)); !sameStrings(got, []string{issues[0].Detail}) {
+		t.Errorf("kept %q, want only the first-party finding", got)
+	}
+}
+
+// TestRunFiltersEveryToolsFindings proves the filter sits in Run itself,
+// so it holds for any tool whatever that tool reports.
+func TestRunFiltersEveryToolsFindings(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{
+		"go.mod": "module example.test/fixture\n\ngo 1.23\n",
+		"lib.go": "package fixture\n",
+	})
+	tool := Tool{Name: "fake", Args: []string{"go", "version"}, Parse: func(string, []byte, []byte, int) []Issue {
+		return []Issue{
+			{Tool: "fake", Detail: "lib.go:1:1: first-party"},
+			{Tool: "fake", Detail: "vendor/dep/x.go:1:1: vendored"},
+			{Tool: "fake", Detail: "testdata/y.go:1:1: testdata"},
+		}
+	}}
+	issues, _ := Run(context.Background(), dir, []Tool{tool}, Options{})
+	if got := details(issues); !sameStrings(got, []string{"lib.go:1:1: first-party"}) {
+		t.Errorf("default run reported %q, want only the first-party finding", got)
+	}
+	issues, _ = Run(context.Background(), dir, []Tool{tool}, Options{IncludeVendor: true})
+	if got := details(issues); !sameStrings(got, []string{"lib.go:1:1: first-party", "vendor/dep/x.go:1:1: vendored"}) {
+		t.Errorf("--vendor run reported %q, want the first-party and vendored findings", got)
+	}
+}
+
+// TestRunGofmtVendorOption runs the real gofmt over a fixture with an
+// unformatted vendored file: left out by default, reported with the
+// vendor option.
+func TestRunGofmtVendorOption(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{
+		"go.mod":            "module example.test/fixture\n\ngo 1.23\n",
+		"lib.go":            "package fixture\n",
+		"vendor/dep/dep.go": "package dep\n\nfunc F()    {\n}\n",
+	})
+	tools := []Tool{{Name: "gofmt", Args: []string{"gofmt", "-l", "."}, ParseFiles: parseGofmt}}
+	if issues, _ := Run(context.Background(), dir, tools, Options{}); len(issues) != 0 {
+		t.Errorf("default run reported %+v, want nothing", issues)
+	}
+	issues, _ := Run(context.Background(), dir, tools, Options{IncludeVendor: true})
+	if len(issues) != 1 || !strings.Contains(issues[0].Detail, filepath.Join("vendor", "dep", "dep.go")) {
+		t.Errorf("--vendor run reported %+v, want the vendored file", issues)
 	}
 }
 
@@ -83,8 +277,8 @@ func TestRunGofix(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tools := []Tool{{Name: "gofix", Resolve: gofixArgs, Parse: parseGofix}}
-	issues, notes := Run(context.Background(), dir, tools)
+	tools := []Tool{{Name: "gofix", Resolve: gofixArgs, ParseFiles: parseGofix}}
+	issues, notes := Run(context.Background(), dir, tools, Options{})
 	if len(notes) != 0 {
 		t.Errorf("unexpected notes: %v", notes)
 	}
@@ -347,10 +541,10 @@ func TestRunGofmtAndVet(t *testing.T) {
 	write("main.go", "package main\n\nfunc main()    {\n}\n") // misformatted on purpose
 
 	tools := []Tool{
-		{Name: "gofmt", Args: []string{"gofmt", "-l", "."}, Parse: parseGofmt},
+		{Name: "gofmt", Args: []string{"gofmt", "-l", "."}, ParseFiles: parseGofmt},
 		{Name: "vet", Args: []string{"go", "vet", "./..."}, Parse: lineParser("vet", false)},
 	}
-	issues, notes := Run(context.Background(), dir, tools)
+	issues, notes := Run(context.Background(), dir, tools, Options{})
 	if len(notes) != 0 {
 		t.Errorf("unexpected notes: %v", notes)
 	}
@@ -393,7 +587,7 @@ func TestRunChecksBuildablePackagesOnly(t *testing.T) {
 	write("stub/impl.go", "//go:build "+foreign+"\n\npackage stub\n\nconst platformName = \""+foreign+"\"\n")
 
 	tools := []Tool{{Name: "vet", Args: []string{"go", "vet", "./..."}, Parse: lineParser("vet", false)}}
-	issues, notes := Run(context.Background(), dir, tools)
+	issues, notes := Run(context.Background(), dir, tools, Options{})
 	if len(notes) != 1 || !strings.Contains(notes[0], "2 of 3") ||
 		!strings.Contains(notes[0], "foreign") || !strings.Contains(notes[0], "stub") {
 		t.Errorf("notes = %v, want one note naming both skipped packages", notes)
@@ -408,7 +602,7 @@ func TestRunSkipsPackagelessModule(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.test/empty\n\ngo 1.23\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	issues, notes := Run(context.Background(), dir, []Tool{{Name: "vet", Args: []string{"go", "vet", "./..."}, Parse: lineParser("vet", false)}})
+	issues, notes := Run(context.Background(), dir, []Tool{{Name: "vet", Args: []string{"go", "vet", "./..."}, Parse: lineParser("vet", false)}}, Options{})
 	if len(issues) != 0 {
 		t.Errorf("issues = %+v, want none", issues)
 	}
@@ -450,7 +644,7 @@ func TestRunTreatsTestOnlyPackageAsBuildable(t *testing.T) {
 		"acceptance/acceptance_test.go": "package acceptance\n\nimport (\n\t\"testing\"\n\n\tfixture \"example.test/fixture\"\n)\n\nfunc TestName(t *testing.T) { _ = fixture.Name() }\n",
 	})
 	var got string
-	_, notes := Run(context.Background(), dir, []Tool{listTool(&got)})
+	_, notes := Run(context.Background(), dir, []Tool{listTool(&got)}, Options{})
 	if len(notes) != 0 {
 		t.Errorf("notes = %v, want none", notes)
 	}
@@ -476,7 +670,7 @@ func TestRunKeepsTestOnlyPackageWhenAnotherIsBroken(t *testing.T) {
 		"stub/impl.go":                  "//go:build " + foreign + "\n\npackage stub\n\nconst platformName = \"" + foreign + "\"\n",
 	})
 	var got string
-	_, notes := Run(context.Background(), dir, []Tool{listTool(&got)})
+	_, notes := Run(context.Background(), dir, []Tool{listTool(&got)}, Options{})
 	if len(notes) != 1 || !strings.Contains(notes[0], "1 of 3") || strings.Contains(notes[0], "acceptance") {
 		t.Errorf("notes = %v, want one note naming only stub", notes)
 	}

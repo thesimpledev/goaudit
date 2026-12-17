@@ -91,6 +91,15 @@ func (c *Client) fetchOnce(ctx context.Context, url, etag string) (res *Result, 
 	if err != nil {
 		return nil, true, fmt.Errorf("fetch feed %s: %w", url, err)
 	}
+	return readResponse(resp, url, etag)
+}
+
+// readResponse turns one HTTP response into a Result and closes its body.
+// retryable reports whether the failure is worth another attempt.
+func readResponse(resp *http.Response, url, etag string) (res *Result, retryable bool, err error) {
+	if resp == nil {
+		return nil, true, fmt.Errorf("fetch feed %s: no response", url)
+	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
