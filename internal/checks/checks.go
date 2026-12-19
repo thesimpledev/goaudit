@@ -76,7 +76,7 @@ func DefaultTools() []Tool {
 		{Name: "gofix", Level: LevelIssue, Resolve: gofixArgs, ParseFiles: parseGofix},
 		{Name: "staticcheck", Level: LevelWarning, Args: []string{"staticcheck", "./..."}, Parse: parseStaticcheck},
 		{Name: "errcheck", Level: LevelWarning, Args: []string{"errcheck", "./..."}, Parse: lineParser("errcheck", false)},
-		{Name: "nilaway", Level: LevelWarning, Args: []string{"nilaway", "-exclude-test-files", "-pretty-print=false", "./..."}, Parse: parseNilaway},
+		{Name: "nilaway", Level: LevelWarning, Resolve: nilawayArgs, Parse: parseNilaway},
 		{Name: "shadow", Level: LevelWarning, Args: []string{"shadow", "./..."}, Parse: lineParser("shadow", false)},
 		{Name: "deadcode", Level: LevelWarning, Args: []string{"deadcode", "-test", "./..."}, Parse: parseDeadcode},
 		// revive exits 0 even when it prints warnings, so its output is
@@ -104,6 +104,22 @@ func gofixArgs(string) ([]string, string) {
 		return nil, "go fix skipped: this toolchain has no -diff mode (Go 1.26+); the audit never applies fixes"
 	}
 	return []string{"go", "fix", "-diff", "./..."}, ""
+}
+
+// nilawayArgs limits nilaway to the project's own modules. Left to its
+// default, nilaway also analyzes the standard library and every
+// dependency, and reports nil flows that start in code the project cannot
+// change. Outside a module go list names a placeholder with no go.mod;
+// nilaway is then skipped, so it never falls back to analyzing everything.
+func nilawayArgs(dir string) ([]string, string) {
+	cmd := exec.Command("go", "list", "-m", "-f", "{{if .GoMod}}{{.Path}}{{end}}")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	modules := strings.Fields(string(out))
+	if err != nil || len(modules) == 0 {
+		return nil, "nilaway skipped: cannot read the project's module path"
+	}
+	return []string{"nilaway", "-include-pkgs=" + strings.Join(modules, ","), "-exclude-test-files", "-pretty-print=false", "./..."}, ""
 }
 
 // reviveArgs prefers a revive.toml committed in the scanned project, then

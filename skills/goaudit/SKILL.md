@@ -62,6 +62,12 @@ The code checks never report a finding located in a `vendor`,
 reports the ones in `vendor` folders. Do not add it unless asked: the
 dependency checks cover vendored modules either way.
 
+nilaway analyzes only the project's own modules. A function from the
+standard library or a dependency is assumed to return a non-nil value,
+so a clean nilaway result says nothing about a nil such a call can
+return. Without a readable module path nilaway is skipped, with the note
+`nilaway skipped: cannot read the project's module path`.
+
 Check that `goaudit` is on `PATH` before relying on it. If it is
 missing:
 

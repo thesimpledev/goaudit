@@ -115,7 +115,7 @@ quality/security pipeline, with all tool noise stripped:
 | `go mod tidy -diff` | `WARNING` — go.mod/go.sum no longer match what the code imports (runs first, prints only, never applied; skipped with a note when the module graph cannot be loaded, e.g. offline) |
 | `gofmt -l` | `WARNING` — files needing formatting (list only) |
 | `go vet`, `errcheck` | `WARNING` — one line per diagnostic |
-| `nilaway -exclude-test-files`, `shadow`, `deadcode -test` | `WARNING` — one line per diagnostic (nilaway's trace of where the nil came from is folded onto its line; deadcode is skipped silently for modules with no `main` package). The only checks a [versioned `//nolint`](#suppressing-a-check-finding) can suppress |
+| `nilaway -include-pkgs=<module> -exclude-test-files`, `shadow`, `deadcode -test` | `WARNING` — one line per diagnostic (nilaway analyzes [only the project's own code](#nilaway-checks-only-your-own-code), and its trace of where the nil came from is folded onto its line; deadcode is skipped silently for modules with no `main` package). The only checks a [versioned `//nolint`](#suppressing-a-check-finding) can suppress |
 | `staticcheck` | `WARNING` for its `SA` bug checks; `ISSUE` for the simplification (`S1`), style (`ST1`), quickfix (`QF`) and unused (`U`) checks |
 | `go test -race -vet=all -shuffle=on -count=1 -timeout=30s` | `WARNING` — failing tests, build failures, data races |
 | `revive` | `ISSUE` — one line per diagnostic |
@@ -137,6 +137,18 @@ reports there (`gofmt`, and any other tool that walks into `vendor` on
 its own) and does not make a tool load vendored packages. The
 dependency audit, `govulncheck`, and `capslock` cover vendored modules
 either way.
+
+### nilaway checks only your own code
+
+Left to its default, nilaway analyzes the standard library and every
+dependency as well, and reports nil flows that start in code the project
+cannot change. goaudit runs it with `-include-pkgs` set to the project's
+module path (every module, in a workspace), so only the project's own
+packages are analyzed. Everything outside them is taken at its word: a
+function from the standard library or a dependency is assumed to return
+a non-nil value, so a nil it can return is not traced. If the module
+path cannot be read, nilaway is skipped with a note instead of being run
+over everything.
 
 The text report shows at most 10 lines per tool per project, summing
 the rest into one `+N more` line — but the counts in the result line

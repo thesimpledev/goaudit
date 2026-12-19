@@ -471,6 +471,56 @@ func TestParseNilawayFoldsContinuationLines(t *testing.T) {
 	}
 }
 
+func resolveNilaway(t *testing.T, dir string) (args []string, note string) {
+	t.Helper()
+	tool := defaultTool(t, "nilaway")
+	if tool.Resolve == nil {
+		t.Fatal("nilaway has no Resolve hook, so it cannot be limited to the project's module")
+	}
+	return tool.Resolve(dir)
+}
+
+// TestNilawayAnalyzesOnlyTheProjectsModule checks that nilaway is told to
+// analyze the audited project's own module, leaving the standard library
+// and every dependency out.
+func TestNilawayAnalyzesOnlyTheProjectsModule(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{
+		"go.mod": "module example.test/fixture\n\ngo 1.23\n",
+		"lib.go": "package fixture\n",
+	})
+	args, note := resolveNilaway(t, dir)
+	want := []string{"nilaway", "-include-pkgs=example.test/fixture", "-exclude-test-files", "-pretty-print=false", "./..."}
+	if !sameStrings(args, want) || note != "" {
+		t.Errorf("args = %q, note = %q\nwant   %q with no note", args, note, want)
+	}
+}
+
+func TestNilawayAnalyzesEveryWorkspaceModule(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{
+		"go.work":      "go 1.23\n\nuse (\n\t./one\n\t./two\n)\n",
+		"one/go.mod":   "module example.test/one\n\ngo 1.23\n",
+		"one/one.go":   "package one\n",
+		"two/go.mod":   "module example.test/two\n\ngo 1.23\n",
+		"two/two.go":   "package two\n",
+		"one/sub/s.go": "package sub\n",
+	})
+	args, note := resolveNilaway(t, dir)
+	if note != "" || len(args) < 2 || args[1] != "-include-pkgs=example.test/one,example.test/two" {
+		t.Errorf("args = %q, note = %q, want both workspace modules in -include-pkgs", args, note)
+	}
+}
+
+// TestNilawaySkippedWithoutAModule checks that nilaway is skipped with a
+// note, not run over everything, when the module path cannot be read.
+func TestNilawaySkippedWithoutAModule(t *testing.T) {
+	args, note := resolveNilaway(t, t.TempDir())
+	if len(args) != 0 || !strings.Contains(note, "nilaway skipped") {
+		t.Errorf("args = %q, note = %q, want no args and a skip note", args, note)
+	}
+}
+
 func TestShadowReportsEachDiagnostic(t *testing.T) {
 	out := []byte("/proj/main.go:29:3: declaration of \"x\" shadows declaration at line 27\n" +
 		"/proj/main.go:40:3: declaration of \"err\" shadows declaration at line 35\n")
